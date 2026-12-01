@@ -283,6 +283,26 @@ def test_files_post_body():
         assert route.called
 
 
+@pytest.mark.parametrize("using", ["httpx", "httpcore"])
+async def test_files_post_body_binary_file(client, tmp_path, using):
+    content = b"binary upload\x00\xff\n"
+    path = tmp_path / "payload.bin"
+    path.write_bytes(content)
+    url = "https://foo.bar/"
+
+    with path.open("rb") as fileobj, MockRouter(using=using) as router:
+        fileobj.seek(7)
+        files = {"upload": ("payload.bin", fileobj)}
+        route = router.post(url, files=files).respond(201)
+        assert fileobj.tell() == 7
+
+        response = httpx.post(url, files=files)
+        assert response.status_code == 201
+        response = await client.post(url, files=files)
+        assert response.status_code == 201
+        assert route.call_count == 2
+
+
 async def test_raising_content(client):
     async with MockRouter() as respx_mock:
         url = "https://foo.bar/"

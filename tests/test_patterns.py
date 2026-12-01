@@ -1,4 +1,5 @@
 import io
+import os
 import re
 from unittest.mock import ANY
 
@@ -537,6 +538,74 @@ def test_files_pattern(lookup, files, request_files, expected):
     )
     match = Files(files, lookup=lookup).match(request)
     assert bool(match) is expected
+
+
+@pytest.mark.parametrize("lookup", [Lookup.EQUAL, Lookup.CONTAINS])
+@pytest.mark.parametrize("offset", [0, 7])
+@pytest.mark.parametrize("buffering", [0, -1])
+def test_files_pattern_binary_file(tmp_path, lookup, offset, buffering):
+    content = b"binary upload\x00\xff\n"
+    path = tmp_path / "payload.bin"
+    path.write_bytes(content)
+
+    with path.open("rb", buffering=buffering) as fileobj:
+        fileobj.seek(offset)
+        pattern = Files({"upload": ("payload.bin", fileobj)}, lookup=lookup)
+        assert fileobj.tell() == offset
+        assert not fileobj.closed
+
+    request = httpx.Request(
+        "POST", "https://foo.bar/", files={"upload": ("payload.bin", content)}
+    )
+    different = httpx.Request(
+        "POST", "https://foo.bar/", files={"upload": ("payload.bin", b"different")}
+    )
+    assert pattern.match(request)
+    assert not pattern.match(different)
+
+
+@pytest.mark.parametrize("offset", [0, 7])
+def test_files_pattern_bytesio_cursor(offset):
+    content = b"binary upload\x00\xff\n"
+    with io.BytesIO(content) as fileobj:
+        fileobj.seek(offset)
+        pattern = Files({"upload": ("payload.bin", fileobj)})
+        assert fileobj.tell() == offset
+        request = httpx.Request(
+            "POST", "https://foo.bar/", files={"upload": ("payload.bin", content)}
+        )
+        assert pattern.match(request)
+        assert fileobj.tell() == offset
+
+
+def test_files_pattern_nonseekable_file():
+    content = b"streamed upload\x00\xff\n"
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(write_fd, "wb") as writer:
+        writer.write(content)
+    with os.fdopen(read_fd, "rb") as fileobj:
+        pattern = Files({"upload": ("payload.bin", fileobj)})
+    request = httpx.Request(
+        "POST", "https://foo.bar/", files={"upload": ("payload.bin", content)}
+    )
+    assert pattern.match(request)
+
+
+def test_files_pattern_read_error_restores_cursor():
+    error = OSError("upload read failed")
+
+    class FailingRead(io.BytesIO):
+        def read(self, *args):
+            self.seek(1, io.SEEK_CUR)
+            raise error
+
+    with FailingRead(b"upload content") as fileobj:
+        fileobj.seek(4)
+        with pytest.raises(OSError, match="upload read failed") as raised:
+            Files({"upload": ("payload.bin", fileobj)})
+        assert raised.value is error
+        assert fileobj.tell() == 4
+        assert not fileobj.closed
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,3 @@
-import io
 import json as jsonlib
 import operator
 import pathlib
@@ -9,6 +8,7 @@ from functools import reduce
 from http.cookies import SimpleCookie
 from types import MappingProxyType
 from typing import (
+    IO,
     Any,
     Callable,
     ClassVar,
@@ -22,6 +22,7 @@ from typing import (
     Tuple,
     Type,
     Union,
+    cast,
 )
 from unittest.mock import ANY
 
@@ -603,8 +604,22 @@ class Files(MultiItemsMixin, Pattern):
             fileobj = value
 
         # Normalize file-like objects and strings to bytes to allow equality check
-        if isinstance(fileobj, io.BytesIO):
-            fileobj = fileobj.read()
+        if hasattr(fileobj, "read"):
+            stream = cast(IO[bytes], fileobj)
+            try:
+                position = stream.tell()
+            except (AttributeError, OSError):
+                position = None
+            try:
+                stream.seek(0)
+            except (AttributeError, OSError):
+                position = None
+            try:
+                content = stream.read()
+            finally:
+                if position is not None:
+                    stream.seek(position)
+            fileobj = content
         elif isinstance(fileobj, str):
             fileobj = fileobj.encode()
 

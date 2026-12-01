@@ -349,6 +349,10 @@ respx.post("https://example.org/", files={"some_file": ("filename.txt", b"...")}
 respx.post("https://example.org/", files={"some_file": ("filename.txt", ANY)})
 ```
 
+Binary file objects are also accepted. When registering a route, seekable files are
+read from the beginning without changing their current position. Non-seekable
+streams are read from their current position and consumed.
+
 ### JSON
 Matches request *json* content, using [eq](#eq) as default lookup.
 > Key: `json`  

@@ -94,6 +94,8 @@ def test_pass_through():
     [
         ("https://foo.bar/api/baz/", {"url": "/baz/"}, True),
         ("https://foo.bar/api/baz/", {"path__regex": r"^/(?P<slug>\w+)/$"}, True),
+        ("https://foo.bar/api/baz/", {"path__in": ["/egg/", "baz/"]}, True),
+        ("https://foo.bar/api/ham/", {"path__in": ["/egg/", "baz/"]}, False),
         ("http://foo.bar/api/baz/", {"url": "/baz/"}, False),
         ("https://ham.spam/api/baz/", {"url": "/baz/"}, False),
         ("https://foo.bar/baz/", {"url": "/baz/"}, False),
@@ -422,6 +424,89 @@ def test_routelist__add():
     routes.add(hamspam, name="hamspam")
     assert list(routes) == [foobar, hamspam]
     assert routes["hamspam"] == hamspam
+
+
+def test_in_lookup_routes():
+    router = Router(assert_all_mocked=False)
+    host_route = router.route(host__in=["example.org", "example.com"]).respond(201)
+    port_route = router.route(port__in=[2375, 2376]).respond(202)
+    path_route = router.route(path__in=["api/v1/foo/", "/api/v2/foo/"]).respond(203)
+    method_route = router.route(method__in={"PUT", "PATCH"}).respond(204)
+    scheme_route = router.route(
+        scheme__in={"http", "https"}, host="other.test"
+    ).respond(205)
+
+    assert (
+        router.handler(httpx.Request("GET", "https://example.com/")).status_code == 201
+    )
+    assert (
+        router.handler(httpx.Request("GET", "http://docker.local:2376/")).status_code
+        == 202
+    )
+    assert (
+        router.handler(
+            httpx.Request("GET", "https://other.org/api/v1/foo/")
+        ).status_code
+        == 203
+    )
+    assert (
+        router.handler(httpx.Request("PATCH", "https://other.org/x")).status_code == 204
+    )
+    assert (
+        router.handler(httpx.Request("GET", "http://other.test/x")).status_code == 205
+    )
+
+    # Re-adding with reordered values updates the existing route in place
+    updated_host_route = router.route(host__in=("example.com", "example.org")).respond(
+        206
+    )
+    assert updated_host_route is host_route
+    assert len(router.routes) == 5
+    assert (
+        router.handler(httpx.Request("GET", "https://example.org/")).status_code == 206
+    )
+    assert port_route.called
+    assert path_route.called
+    assert method_route.called
+    assert scheme_route.called
+
+
+def test_in_lookup_hash_collision_and_path_edge_cases():
+    router = Router(assert_all_mocked=False)
+    route1 = router.route(port__in=(277, 721)).respond(201)
+    route2 = router.route(port__in=(374, 562)).respond(202)
+    assert route1 is not route2
+    assert len(router.routes) == 2
+
+    prefix_route = router.route(path__startswith=("/v1/", "/v2/")).respond(203)
+    double_slash_route = router.route(path__in=("//foo/bar",)).respond(204)
+
+    assert (
+        router.handler(httpx.Request("GET", "http://example.org:277/")).status_code
+        == 201
+    )
+    assert (
+        router.handler(httpx.Request("GET", "http://example.org:374/")).status_code
+        == 202
+    )
+    assert (
+        router.handler(httpx.Request("GET", "https://example.org/v1/item")).status_code
+        == 203
+    )
+    assert (
+        router.handler(httpx.Request("GET", "https://example.org/v2/item")).status_code
+        == 203
+    )
+    assert (
+        router.handler(httpx.Request("GET", "https://example.org//foo/bar")).status_code
+        == 204
+    )
+    assert (
+        router.handler(httpx.Request("GET", "https://example.org/bar")).status_code
+        == 200
+    )
+    assert prefix_route.called
+    assert double_slash_route.called
 
 
 def test_routelist__pop():

@@ -13,6 +13,8 @@ from typing import (
     Callable,
     ClassVar,
     Dict,
+    FrozenSet,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -125,11 +127,16 @@ class Pattern(ABC):
     def __repr__(self):  # pragma: nocover
         return f"<{self.__class__.__name__} {self.lookup.value} {repr(self.value)}>"
 
-    def __hash__(self):
-        return hash((self.__class__, self.lookup, self.value))
+    def _key(self) -> Tuple[Any, ...]:
+        return (self.__class__, self.lookup, self.value)
+
+    def __hash__(self) -> int:
+        return hash(self._key())
 
     def __eq__(self, other: object) -> bool:
-        return hash(self) == hash(other)
+        if not isinstance(other, Pattern):
+            return NotImplemented
+        return self._key() == other._key()
 
     def clean(self, value: Any) -> Any:
         """
@@ -269,15 +276,13 @@ class _Invert(Pattern):
 class Method(Pattern):
     key = "method"
     lookups = (Lookup.EQUAL, Lookup.IN)
-    value: Union[str, Sequence[str]]
+    value: Union[str, FrozenSet[str]]
 
-    def clean(self, value: Union[str, Sequence[str]]) -> Union[str, Sequence[str]]:
-        if isinstance(value, str):
-            value = value.upper()
-        else:
-            assert isinstance(value, Sequence)
-            value = tuple(v.upper() for v in value)
-        return value
+    def clean(self, value: Union[str, Iterable[str]]) -> Union[str, FrozenSet[str]]:
+        if self.lookup is Lookup.IN:
+            return frozenset(v.upper() for v in _ensure_iterable(value))
+        assert isinstance(value, str)
+        return value.upper()
 
     def parse(self, request: httpx.Request) -> str:
         return request.method
@@ -312,13 +317,11 @@ class MultiItemsMixin:
             else value
         )
 
-    def __hash__(self):
-        return hash(
-            (
-                self.__class__,
-                self.lookup,
-                self._multi_items(self.value, encode_any=True),
-            )
+    def _key(self) -> Tuple[Any, ...]:
+        return (
+            self.__class__,
+            self.lookup,
+            self._multi_items(self.value, encode_any=True),
         )
 
     def _eq(self, value: Any) -> Match:
@@ -357,8 +360,8 @@ class Cookies(Pattern):
     lookups = (Lookup.CONTAINS, Lookup.EQUAL)
     value: Set[Tuple[str, str]]
 
-    def __hash__(self):
-        return hash((self.__class__, self.lookup, tuple(sorted(self.value))))
+    def _key(self) -> Tuple[Any, ...]:
+        return (self.__class__, self.lookup, tuple(sorted(self.value)))
 
     def clean(self, value: CookieTypes) -> Set[Tuple[str, str]]:
         if isinstance(value, dict):
@@ -385,15 +388,13 @@ class Cookies(Pattern):
 class Scheme(Pattern):
     key = "scheme"
     lookups = (Lookup.EQUAL, Lookup.IN)
-    value: Union[str, Sequence[str]]
+    value: Union[str, FrozenSet[str]]
 
-    def clean(self, value: Union[str, Sequence[str]]) -> Union[str, Sequence[str]]:
-        if isinstance(value, str):
-            value = value.lower()
-        else:
-            assert isinstance(value, Sequence)
-            value = tuple(v.lower() for v in value)
-        return value
+    def clean(self, value: Union[str, Iterable[str]]) -> Union[str, FrozenSet[str]]:
+        if self.lookup is Lookup.IN:
+            return frozenset(v.lower() for v in _ensure_iterable(value))
+        assert isinstance(value, str)
+        return value.lower()
 
     def parse(self, request: httpx.Request) -> str:
         return request.url.scheme
@@ -402,13 +403,16 @@ class Scheme(Pattern):
 class Host(Pattern):
     key = "host"
     lookups = (Lookup.EQUAL, Lookup.REGEX, Lookup.IN)
-    value: Union[str, RegexPattern[str], Sequence[str]]
+    value: Union[str, RegexPattern[str], FrozenSet[str]]
 
     def clean(
-        self, value: Union[str, RegexPattern[str]]
-    ) -> Union[str, RegexPattern[str]]:
+        self, value: Union[str, RegexPattern[str], Iterable[str]]
+    ) -> Union[str, RegexPattern[str], FrozenSet[str]]:
         if self.lookup is Lookup.REGEX and isinstance(value, str):
-            value = re.compile(value)
+            return re.compile(value)
+        elif self.lookup is Lookup.IN:
+            return frozenset(_ensure_iterable(value))
+        assert isinstance(value, (str, RegexPattern))
         return value
 
     def parse(self, request: httpx.Request) -> str:
@@ -418,7 +422,15 @@ class Host(Pattern):
 class Port(Pattern):
     key = "port"
     lookups = (Lookup.EQUAL, Lookup.IN)
-    value: Optional[int]
+    value: Union[Optional[int], FrozenSet[Optional[int]]]
+
+    def clean(
+        self, value: Union[Optional[int], Iterable[Optional[int]]]
+    ) -> Union[Optional[int], FrozenSet[Optional[int]]]:
+        if self.lookup is Lookup.IN:
+            return frozenset(_ensure_iterable(value))
+        assert value is None or isinstance(value, int)
+        return value
 
     def parse(self, request: httpx.Request) -> Optional[int]:
         scheme = request.url.scheme
@@ -430,29 +442,28 @@ class Port(Pattern):
 class Path(Pattern):
     key = "path"
     lookups = (Lookup.EQUAL, Lookup.REGEX, Lookup.STARTS_WITH, Lookup.IN)
-    value: Union[str, Sequence[str], RegexPattern[str]]
+    value: Union[str, Tuple[str, ...], FrozenSet[str], RegexPattern[str]]
+
+    def _clean_path(self, value: str) -> str:
+        # Ensure a leading slash. Note we don't use urljoin or httpx.URL
+        # because their behaviour with multiple slashes (e.g. "//foo/bar")
+        # is incorrect - see https://github.com/lundberg/respx/issues/273
+        if not value.startswith("/"):
+            return f"/{value}"
+        return value
 
     def clean(
-        self, value: Union[str, RegexPattern[str]]
-    ) -> Union[str, RegexPattern[str]]:
+        self, value: Union[str, RegexPattern[str], Iterable[str]]
+    ) -> Union[str, RegexPattern[str], Tuple[str, ...], FrozenSet[str]]:
         if self.lookup in (Lookup.EQUAL, Lookup.STARTS_WITH) and isinstance(value, str):
-            # Percent encode path, i.e. revert parsed path by httpx.URL.
-            # Borrowed from HTTPX's "private" quote and percent_encode utilities.
-            path = "".join(
-                char
-                if char
-                in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/"
-                else "".join(f"%{byte:02x}" for byte in char.encode("utf-8")).upper()
-                for char in value
-            )
-            # Ensure a leading slash. Note we don't use urljoin because its
-            # behaviour with multiple slashes in the path is incorrect - see
-            # https://github.com/lundberg/respx/issues/273
-            if not path.startswith("/"):
-                path = f"/{path}"
-            value = httpx.URL(path).path
+            return self._clean_path(value)
+        elif self.lookup is Lookup.STARTS_WITH and isinstance(value, tuple):
+            return tuple(self._clean_path(v) for v in value)
         elif self.lookup is Lookup.REGEX and isinstance(value, str):
-            value = re.compile(value)
+            return re.compile(value)
+        elif self.lookup is Lookup.IN:
+            return frozenset(self._clean_path(v) for v in _ensure_iterable(value))
+        assert isinstance(value, (str, RegexPattern))
         return value
 
     def parse(self, request: httpx.Request) -> str:
@@ -677,6 +688,14 @@ def M(*patterns: Pattern, **lookups: Any) -> Pattern:
         combined_pattern = merge_patterns(combined_pattern, **extras)
 
     return combined_pattern
+
+
+def _ensure_iterable(value: Any) -> Iterable[Any]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Iterable):
+        raise TypeError(
+            f"'in' lookup requires a non-string iterable, got {type(value).__name__!r}"
+        )
+    return value
 
 
 def get_scheme_port(scheme: Optional[str]) -> Optional[int]:

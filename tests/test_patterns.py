@@ -102,6 +102,7 @@ def test_m_pattern(kwargs, url, expected):
         (Lookup.EQUAL, "POST", False),
         (Lookup.IN, ["get", "POST"], True),
         (Lookup.IN, ["POST", "PUT"], False),
+        (Lookup.IN, {"get", "POST"}, True),
     ],
 )
 def test_method_pattern(lookup, value, expected):
@@ -157,6 +158,7 @@ def test_cookies_pattern__hash():
         (Lookup.EQUAL, "HTTPS", True),
         (Lookup.EQUAL, "http", False),
         (Lookup.IN, ["http", "HTTPS"], True),
+        (Lookup.IN, {"http", "HTTPS"}, True),
     ],
 )
 def test_scheme_pattern(lookup, scheme, expected):
@@ -170,6 +172,9 @@ def test_scheme_pattern(lookup, scheme, expected):
         (Lookup.EQUAL, "foo.bar", True),
         (Lookup.EQUAL, "ham.spam", False),
         (Lookup.REGEX, r".+\.bar", True),
+        (Lookup.REGEX, re.compile(r".+\.bar"), True),
+        (Lookup.IN, ["foo.bar", "ham.spam"], True),
+        (Lookup.IN, {"ham.spam", "egg.yolk"}, False),
     ],
 )
 def test_host_pattern(lookup, host, expected):
@@ -190,6 +195,8 @@ def test_host_pattern(lookup, host, expected):
         (Lookup.IN, [80, 443], "http://foo.bar/", True),
         (Lookup.IN, [80, 443], "https://foo.bar/", True),
         (Lookup.IN, [80, 443], "https://foo.bar:8080/", False),
+        (Lookup.IN, [80, None], "//foo.bar/", True),
+        (Lookup.IN, {80, 443}, "https://foo.bar/", True),
     ],
 )
 def test_port_pattern(lookup, port, url, expected):
@@ -218,6 +225,36 @@ def test_path_pattern():
 
     request = httpx.Request("GET", "https://foo.bar/baz/")
     assert Path(["/egg/", "/baz/"], lookup=Lookup.IN).match(request)
+    assert Path(["egg/", "baz/"], lookup=Lookup.IN).match(request)
+    assert Path(["foo//bar"], lookup=Lookup.IN).match(
+        httpx.Request("GET", "https://foo.bar/foo//bar")
+    )
+    assert Path(["/\x08"], lookup=Lookup.IN).match(
+        httpx.Request("GET", "https://foo.bar/%08")
+    )
+    assert Path([""], lookup=Lookup.IN).match(httpx.Request("GET", "https://foo.bar"))
+
+    # Leading double slashes must not be parsed as scheme-relative URLs
+    assert Path("//foo/bar").match(httpx.Request("GET", "https://foo.bar//foo/bar"))
+    assert not Path("//foo/bar").match(httpx.Request("GET", "https://foo.bar/bar"))
+    assert Path(("//foo/bar",), lookup=Lookup.IN).match(
+        httpx.Request("GET", "https://foo.bar//foo/bar")
+    )
+    assert not Path(("//foo/bar",), lookup=Lookup.IN).match(
+        httpx.Request("GET", "https://foo.bar/bar")
+    )
+    assert Path(("//",), lookup=Lookup.IN).match(
+        httpx.Request("GET", "https://foo.bar//")
+    )
+    assert not Path(("//",), lookup=Lookup.IN).match(
+        httpx.Request("GET", "https://foo.bar/")
+    )
+
+    # Tuple prefixes remain supported for startswith lookup
+    prefix_path = Path(("v1/", "/v2/"), Lookup.STARTS_WITH)
+    assert prefix_path.match(httpx.Request("GET", "https://foo.bar/v1/item"))
+    assert prefix_path.match(httpx.Request("GET", "https://foo.bar/v2/item"))
+    assert not prefix_path.match(httpx.Request("GET", "https://foo.bar/v3/item"))
 
     path = Path("/bar/")
     assert path.strip_base("/foo/bar/") == "/foo/bar/"
@@ -226,6 +263,65 @@ def test_path_pattern():
 
     # Regression test for https://github.com/lundberg/respx/issues/273
     assert Path("foo//bar").clean("foo//bar") == "/foo//bar"
+
+
+def test_in_lookup_hash_and_equality():
+    assert Method(["get", "POST"], Lookup.IN) == Method({"POST", "get"}, Lookup.IN)
+    assert Method(["get", "GET"], Lookup.IN) == Method(("GET",), Lookup.IN)
+    assert Scheme(["http", "HTTPS"], Lookup.IN) == Scheme({"https", "HTTP"}, Lookup.IN)
+
+    hosts = ["foo.bar", "ham.spam"]
+    host_pattern = Host(hosts, Lookup.IN)
+    hosts.append("egg.yolk")
+    assert host_pattern == Host(("ham.spam", "foo.bar"), Lookup.IN)
+    assert host_pattern == Host({"foo.bar", "ham.spam"}, Lookup.IN)
+    assert host_pattern == Host(
+        (h for h in ["foo.bar", "ham.spam"]),
+        Lookup.IN,
+    )
+    assert not host_pattern.match(httpx.Request("GET", "https://egg.yolk/"))
+
+    assert Port([80, 8080], Lookup.IN) == Port({8080, 80}, Lookup.IN)
+    assert Port({80, 8080}, Lookup.IN) == Port({8080, 80}, Lookup.IN)
+    assert Port([80, None], Lookup.IN) == Port((None, 80), Lookup.IN)
+
+    # Hash collisions must not treat distinct patterns as equal
+    c1 = Port((-1,), Lookup.IN)
+    c2 = Port((-2,), Lookup.IN)
+    assert hash(c1) == hash(c2)
+    assert c1 != c2
+    assert Port((277, 721), Lookup.IN) != Port((374, 562), Lookup.IN)
+    assert Host("foo.bar") != "foo.bar"
+    assert Host("foo.bar") == ANY
+    assert Files({"f": ANY}) != Files({"f": b"foo"})
+
+    assert Path(["egg/", "/baz/"], Lookup.IN) == Path({"/baz/", "/egg/"}, Lookup.IN)
+    assert Path(["egg/", "egg/"], Lookup.IN) == Path(("/egg/",), Lookup.IN)
+
+    # Empty `in` lookups remain hashable and skipped by M()
+    assert hash(Host([], Lookup.IN)) == hash(Host((), Lookup.IN))
+    assert not Host(iter(()), Lookup.IN).match(httpx.Request("GET", "https://foo.bar/"))
+    assert M(host__in=[]) == Noop()
+    assert M(host__in=iter(())) == Noop()
+    assert M(port__in=[]) == Noop()
+    assert M(path__in=[]) == Noop()
+
+
+@pytest.mark.parametrize(
+    ("pattern_cls", "value"),
+    [
+        (Method, "GET"),
+        (Scheme, "https"),
+        (Host, "foo.bar"),
+        (Host, b"foo.bar"),
+        (Port, 80),
+        (Port, "80"),
+        (Path, "/baz/"),
+    ],
+)
+def test_in_lookup_invalid_value(pattern_cls, value):
+    with pytest.raises(TypeError, match="non-string iterable"):
+        pattern_cls(value, lookup=Lookup.IN)
 
 
 @pytest.mark.parametrize(

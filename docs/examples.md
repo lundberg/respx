@@ -71,24 +71,44 @@ def test_list_users(mocked_api):
 
 **Session Scoped Fixtures**
 
-If a session scoped RESPX fixture is used in an async context, you also need to broaden the `pytest-asyncio`
- [event_loop](https://github.com/pytest-dev/pytest-asyncio#event_loop) fixture.
- You can use the `session_event_loop` utility for this. 
+For current `pytest-asyncio` versions, use `pytest_asyncio.fixture` with
+`scope="session"` and `loop_scope="session"` instead of defining a custom
+`event_loop` fixture. Mark the test with the session loop scope if it should
+run in the same loop as the fixture. Using `pytest_asyncio.fixture` also
+lets the example work with pytest-asyncio's strict mode.
 
 ``` python
 # conftest.py
-import pytest
+import pytest_asyncio
 import respx
 
-from respx.fixtures import session_event_loop as event_loop  # noqa: F401
 
-
-@pytest.fixture(scope="session")
-async def mocked_api(event_loop):  # noqa: F811
-    async with respx.mock(base_url="https://foo.bar") as respx_mock:
-        ...
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def session_mocked_api():
+    async with respx.mock(
+        base_url="https://foo.bar", assert_all_called=False
+    ) as respx_mock:
+        respx_mock.get("/users/").respond(200, json=[])
         yield respx_mock
 ```
+
+``` python
+# test_api.py
+import httpx
+import pytest
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_list_users_in_session(session_mocked_api):
+    async with httpx.AsyncClient(trust_env=False) as client:
+        response = await client.get("https://foo.bar/users/")
+    assert response.status_code == 200
+    assert response.json() == []
+```
+
+For details, see [pytest-asyncio's fixture loop scope guide][fixture-loop-scope].
+
+[fixture-loop-scope]: https://pytest-asyncio.readthedocs.io/en/stable/how-to-guides/change_fixture_loop.html
 
 ### Async Test Cases
 ``` python

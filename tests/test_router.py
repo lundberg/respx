@@ -1,4 +1,5 @@
 import warnings
+from typing import Iterator, List
 
 import httpcore
 import httpx
@@ -317,6 +318,37 @@ def test_side_effect_decorator():
     response = router.handler(request)
     assert response.status_code == 201
     assert response.json() == {"message": "OK"}
+
+
+def test_snapshot_preserves_lazy_iterable_side_effects() -> None:
+    generated: List[int] = []
+
+    def responses() -> Iterator[httpx.Response]:
+        for status in (202, 204):
+            generated.append(status)
+            yield httpx.Response(status)
+
+    router = Router()
+    url = "https://foo.bar/"
+    router.get(url).mock(side_effect=responses())
+
+    router.snapshot()
+    assert generated == []
+    assert router.handler(httpx.Request("GET", url)).status_code == 202
+    assert generated == [202]
+
+    router.snapshot()
+    assert generated == [202]
+    assert router.handler(httpx.Request("GET", url)).status_code == 204
+
+    router.rollback()
+    assert router.handler(httpx.Request("GET", url)).status_code == 204
+    router.rollback()
+    assert router.handler(httpx.Request("GET", url)).status_code == 202
+    assert router.handler(httpx.Request("GET", url)).status_code == 204
+    assert generated == [202, 204]
+    with pytest.raises(StopIteration):
+        router.handler(httpx.Request("GET", url))
 
 
 def test_rollback():

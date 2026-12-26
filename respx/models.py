@@ -1,4 +1,5 @@
 import inspect
+import itertools
 from typing import (
     Any,
     Dict,
@@ -221,12 +222,10 @@ class Route:
             self._side_effect = side_effect
 
     def snapshot(self) -> None:
-        # Clone iterator-type side effect to not get pre-exhausted when rolled back
         side_effect = self._side_effect
         if isinstance(side_effect, Iterator):
-            side_effects = tuple(side_effect)
-            self._side_effect = iter(side_effects)
-            side_effect = iter(side_effects)
+            # Keep a replay position without running the side effect early.
+            self._side_effect, side_effect = itertools.tee(side_effect)
 
         self._snapshots.append(
             (
